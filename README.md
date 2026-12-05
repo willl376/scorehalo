@@ -202,6 +202,17 @@ clef/content mismatches. Two things worth knowing when reading the output:
   (`rc=40`), so per-page measure damage is not by itself fatal; the failure lives
   in the joiner's merge. Any fix belongs there.
 
+Clef checks follow the clef in force at each note, not the first one in the part.
+A part that changes clef mid-score (a vocal line dropping to bass, a piano hand
+crossing staves) is judged per declaration, and a finding from a later clef says
+`from measure N`. A `C` declaration carries no `<line>`, so a C sign is read as
+alto (F3..G4); soprano and tenor clefs remain a documented limitation.
+
+Empty bars are counted from the raw XML rather than from the note streams, since a
+bar with no notes produces no stream entry at all. That scan is namespace-aware:
+a namespaced MusicXML document is audited the same as a plain one, where it used
+to report nothing.
+
 ## Joining pages
 
 `scorehalo join` concatenates pages into one part. homr emits each detected
@@ -329,7 +340,10 @@ at 300 dpi with MuseScore, then degrades it (200-ppi resample, blur, JPEG
 artifacts, skew, speckle) to imitate the 1972 photocopy scans.
 `bench_fixtures.py` pushes each fixture through the real `convert` path and
 reports the substitution classes: exact, right-pitch-wrong-duration,
-wrong-pitch, missed, spurious.
+wrong-pitch, missed, spurious. Unmatched notes are paired by proximity in time
+(within two quarter notes), never by list position: a note missed at beat 20 and
+an unrelated note invented at beat 60 are reported as one miss plus one
+invention, not as a pitch substitution.
 
 Current result (6-measure fixture, skew seed 7, `none`/`light`/`scan`, MuseScore
 3.6.2 engraving → image): **37 of 37 notes exact in every degradation case —

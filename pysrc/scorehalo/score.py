@@ -39,6 +39,7 @@ def parse_document(path):
      "time": (beats, beat_type) or None,
      "clefs": {(part_index, staff): sign},
      "clef_decls": [(part_index, staff, sign), ...],
+     "clef_events": {(part_index, staff): [(onset, sign), ...]},
      "streams": {(part, staff, voice): [(measure, onset, local, kind, pitch, dur, chord), ...]}}
 
     `onset` is cumulative from the start of the part; `local` is relative to
@@ -53,6 +54,7 @@ def parse_document(path):
         "time": None,
         "clefs": {},
         "clef_decls": [],
+        "clef_events": {},
         "streams": {},
     }
     parts = [p for p in root.iter() if _local(p.tag) == "part"]
@@ -61,7 +63,8 @@ def parse_document(path):
         divisions = 1
         base = Fraction(0)
         staves = 1
-        for measure in [m for m in part if _local(m.tag) == "measure"]:
+        measures = [m for m in part if _local(m.tag) == "measure"]
+        for measure_index, measure in enumerate(measures, start=1):
             for attr in measure.iter():
                 tag = _local(attr.tag)
                 if tag == "divisions":
@@ -89,13 +92,34 @@ def parse_document(path):
                             beat_type = c.text
                     if beats and beat_type:
                         doc["time"] = (int(beats), int(beat_type))
-            measure_no = measure.get("number") or str(len(doc["streams"]) + 1)
+            # Unnumbered measures fall back to their position in the part. The
+            # old fallback used the running stream count, which labelled the
+            # second and third measures "3" and "3" and merged them into one
+            # bucket, inventing collisions and broken bars.
+            measure_no = measure.get("number") or str(measure_index)
             cursor = Fraction(0)
             span = Fraction(0)
             last_onset = Fraction(0)
             for child in measure:
                 tag = _local(child.tag)
-                if tag == "backup":
+                if tag == "attributes":
+                    for declaration in child:
+                        if _local(declaration.tag) != "clef":
+                            continue
+                        clef_staff = declaration.get("number") or "1"
+                        clef_sign = next(
+                            (
+                                c.text
+                                for c in declaration
+                                if _local(c.tag) == "sign"
+                            ),
+                            None,
+                        )
+                        if clef_sign:
+                            doc["clef_events"].setdefault(
+                                (part_index, clef_staff), []
+                            ).append((base + cursor, clef_sign))
+                elif tag == "backup":
                     for n in child:
                         if _local(n.tag) == "duration":
                             cursor -= _quarter(n.text, divisions)
@@ -151,6 +175,8 @@ def parse_document(path):
         slot = doc["clefs"]
         if slot.get((part_index, staff)) in (None, sign) or len(doc["clef_decls"]) == 1:
             slot[(part_index, staff)] = sign
+    for events in doc["clef_events"].values():
+        events.sort(key=lambda event: event[0])
     return doc
 
 
@@ -176,6 +202,51 @@ def parse_streams(path):
 
 
 MAX_DP_CELLS = 1_500_000
+
+# Unmatched notes may still be the same musical event read differently (a wrong
+# pitch, not a missing note). Pair them only when they sit this close in time.
+LOOSE_ONSET_WINDOW = Fraction(2)
+
+
+def _pair_loose(stats, loose_truth, loose_pred, window=LOOSE_ONSET_WINDOW):
+    """Pair unmatched pitches by how close they are in time.
+
+    A blind positional zip pairs a note missed at beat 20 with a note invented at
+    beat 60 and calls the result a pitch substitution. Notes that far apart were
+    never the same event, so only pair candidates within ``window`` quarter notes
+    and report the leftovers as genuine misses and inventions.
+
+    Both lists are sorted by onset first, so the scan keeps a moving lower bound
+    instead of rescanning from zero for every note.
+    """
+    used = [False] * len(loose_pred)
+    pred_order = sorted(range(len(loose_pred)), key=lambda index: loose_pred[index][0])
+    paired = 0
+    start = 0
+    for truth_note in sorted(loose_truth, key=lambda item: item[0]):
+        low = truth_note[0] - window
+        while start < len(pred_order) and loose_pred[pred_order[start]][0] < low:
+            start += 1
+        best_index = None
+        best_gap = None
+        cursor = start
+        high = truth_note[0] + window
+        while cursor < len(pred_order) and loose_pred[pred_order[cursor]][0] <= high:
+            index = pred_order[cursor]
+            if not used[index]:
+                gap = abs(loose_pred[index][0] - truth_note[0])
+                if best_gap is None or gap < best_gap:
+                    best_gap, best_index = gap, index
+                    if gap == 0:
+                        break
+            cursor += 1
+        if best_index is None:
+            continue
+        used[best_index] = True
+        paired += 1
+        _count_loose(stats, truth_note, loose_pred[best_index])
+    stats["missed"] += len(loose_truth) - paired
+    stats["spurious"] += used.count(False)
 
 
 def _greedy_ops(a, b):
@@ -244,8 +315,9 @@ def compare_streams(truth, pred):
 
     Alignment runs on pitch first, so a note that is present with the wrong
     duration is reported as a duration error instead of vanishing into a
-    miss/spurious pair. Unmatched notes are then paired in order to surface
-    pitch substitutions.
+    miss/spurious pair. Unmatched notes are then paired by proximity in time to
+    surface pitch substitutions; notes too far apart to be the same event are
+    reported as a miss plus an invention.
     """
     per_stream = {}
     totals = {
@@ -275,10 +347,7 @@ def compare_streams(truth, pred):
             else:
                 if p[j][1] == PITCHED:
                     loose_pred.append(p[j])
-        for a, b in zip(loose_truth, loose_pred):
-            _count_loose(stats, a, b)
-        stats["missed"] += max(0, len(loose_truth) - len(loose_pred))
-        stats["spurious"] += max(0, len(loose_pred) - len(loose_truth))
+        _pair_loose(stats, loose_truth, loose_pred)
         stats["truth_notes"] = sum(1 for n in t if n[1] == PITCHED)
         stats["pred_notes"] = sum(1 for n in p if n[1] == PITCHED)
         per_stream[key] = stats
