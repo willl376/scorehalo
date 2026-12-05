@@ -16,8 +16,10 @@ Checks:
   missing_context      no clef/key/time declared up front
 """
 
+import bisect
 import glob
 import os
+import re
 import xml.etree.ElementTree as ET
 from fractions import Fraction
 
@@ -28,10 +30,26 @@ STEP_ORDER = {"C": 0, "D": 1, "E": 2, "F": 3, "G": 4, "A": 5, "B": 6}
 STAFF_RANGE = {
     "G": (("E", 4), ("F", 5)),
     "F": (("G", 2), ("A", 3)),
-    "C": (("E", 4), ("F", 5)),
+    # Alto clef: C4 on the middle line, so the five lines run F3..G4.
+    # A "C" sign can also mean soprano/tenor clef, which sits on another line;
+    # the declaration carries no line here, so those stay a known limitation.
+    "C": (("F", 3), ("G", 4)),
 }
 
 LEDGER_TOLERANCE = 4
+
+_NATURAL_PIECE = re.compile(r"(\d+)")
+
+
+def _natural_key(label):
+    """Natural order for measure and staff labels, so 2 precedes 10."""
+    text = "" if label is None else str(label)
+    key = []
+    for piece in _NATURAL_PIECE.split(text):
+        if not piece:
+            continue
+        key.append((0, int(piece), "") if piece.isdigit() else (1, 0, piece))
+    return tuple(key)
 
 
 def _diatonic(pitch):
@@ -54,6 +72,35 @@ def _clef_bounds(sign):
     return low, high
 
 
+def _clef_groups(doc, part, staff, notes):
+    """Split one stream's notes into the clef in force at each note's onset.
+
+    ``parse_document`` records every clef declaration with the onset where it
+    takes effect (``doc["clef_events"]``). A part that changes clef mid-score --
+    a vocal line going from treble to bass, a piano hand crossing staves -- must
+    be judged against the clef in force for each note. Judging the whole stream
+    against the first declaration reported correct writing as ``clef_content``.
+
+    Notes keep their document order; the lookup is a binary search, so a voice
+    whose onsets are not monotonic (``<backup>`` mid-stream) still gets the
+    right clef for every note.
+    """
+    events = (doc.get("clef_events") or {}).get((part, staff)) or []
+    fallback = doc["clefs"].get((part, staff))
+    if not events:
+        return [(fallback, notes)]
+    onsets = [event[0] for event in events]
+    groups = []
+    for note in notes:
+        index = bisect.bisect_right(onsets, note[1]) - 1
+        sign = events[index][1] if index >= 0 else fallback
+        if groups and groups[-1][0] == sign:
+            groups[-1][1].append(note)
+        else:
+            groups.append((sign, [note]))
+    return groups
+
+
 def _fmt(pitch):
     if pitch is None:
         return "rest"
@@ -63,18 +110,29 @@ def _fmt(pitch):
 
 
 def _empty_measures(path):
-    """(part_index, measure_number) for every measure holding zero <note>.
+    """(part_index, measure_label) for every measure holding zero <note>.
 
     Counted from the raw tree rather than from parse_document's note streams: a
     measure with no notes produces no stream entries, so it is structurally
     invisible to every duration-based check.
+
+    Tags are compared with ``local_name`` rather than by literal tag: a namespaced
+    MusicXML document (``<part xmlns=...>``) never matches ``iter("part")``, which
+    made this check silently return nothing for every namespaced score.
     """
     root = ET.parse(path).getroot()
     out = []
-    for part_idx, part in enumerate(root.iter("part")):
-        for meas in part.iter("measure"):
-            if not any(k.tag.split("}")[-1] == "note" for k in meas):
-                out.append((part_idx, meas.get("number")))
+
+    def local_name(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    for part_idx, part in enumerate(
+        node for node in root.iter() if local_name(node.tag) == "part"
+    ):
+        measures = [m for m in part if local_name(m.tag) == "measure"]
+        for index, meas in enumerate(measures, start=1):
+            if not any(local_name(k.tag) == "note" for k in meas.iter()):
+                out.append((part_idx, meas.get("number") or str(index)))
     return out
 
 
@@ -90,7 +148,9 @@ def audit_file(path):
             per_measure.setdefault((key, measure_no), []).append((local, kind, pitch, dur, chord))
 
     measure_totals = {}
-    for (key, measure_no), items in sorted(per_measure.items(), key=lambda kv: (kv[0][0], kv[0][1])):
+    for (key, measure_no), items in sorted(
+        per_measure.items(), key=lambda kv: (kv[0][0], _natural_key(kv[0][1]))
+    ):
         part, staff, voice = key
         total = sum(d for _l, _k, _p, d, chord in items if not chord)
         measure_totals.setdefault(total, 0)
@@ -163,7 +223,11 @@ def audit_file(path):
                 "check": "missing_meter",
                 "severity": 2,
                 "where": "page (all parts)",
-                "detail": f"no <time> declared; content is {modal} quarters per measure",
+                "detail": (
+                    f"no <time> declared; content is {modal} quarters per measure"
+                    if modal is not None
+                    else "no <time> declared and no notated duration to infer a bar length"
+                ),
             }
         )
         for (key, measure_no), items in per_measure.items():
@@ -182,32 +246,38 @@ def audit_file(path):
 
     for key, notes in streams.items():
         part, staff, voice = key
-        sign = doc["clefs"].get((part, staff))
-        bounds = _clef_bounds(sign)
         pitched = [n for n in notes if n[3] == PITCHED and _diatonic(n[4]) is not None]
         if not pitched:
             continue
-        if bounds:
+        groups = _clef_groups(doc, part, staff, pitched)
+        changing = len(groups) > 1
+        for sign, group in groups:
+            bounds = _clef_bounds(sign)
+            if not bounds:
+                continue
             low, high = bounds
-            outliers = [n for n in pitched if not (low - LEDGER_TOLERANCE <= _diatonic(n[4]) <= high + LEDGER_TOLERANCE)]
-            if outliers and len(outliers) > max(2, len(pitched) * 0.05):
+            where = f"part {part} staff {staff} voice {voice}"
+            if changing:
+                where += f" from measure {group[0][0]}"
+            outliers = [n for n in group if not (low - LEDGER_TOLERANCE <= _diatonic(n[4]) <= high + LEDGER_TOLERANCE)]
+            if outliers and len(outliers) > max(2, len(group) * 0.05):
                 sample = ", ".join(_fmt(n[4]) for n in outliers[:4])
                 flags.append(
                     {
                         "check": "outlier_pitch",
                         "severity": 2,
-                        "where": f"part {part} staff {staff} voice {voice}",
-                        "detail": f"{len(outliers)}/{len(pitched)} notes outside a {sign or '?'} staff: {sample}",
+                        "where": where,
+                        "detail": f"{len(outliers)}/{len(group)} notes outside a {sign or '?'} staff: {sample}",
                     }
                 )
-            indices = sorted(_diatonic(n[4]) for n in pitched)
+            indices = sorted(_diatonic(n[4]) for n in group)
             median = indices[len(indices) // 2]
             if median < low - 2 or median > high + 2:
                 flags.append(
                     {
                         "check": "clef_content",
                         "severity": 2,
-                        "where": f"part {part} staff {staff} voice {voice}",
+                        "where": where,
                         "detail": (
                             f"clef is {sign or 'unset'} but the notes sit at median staff position "
                             f"{median - low:+d} relative to the staff"
@@ -250,7 +320,12 @@ def audit_file(path):
         "parts": doc["parts"],
         "staves": doc["staves"],
         "time": doc["time"],
-        "clefs": {f"part {p} staff {s}": sign for (p, s), sign in sorted(doc["clefs"].items())},
+        "clefs": {
+            f"part {p} staff {s}": sign
+            for (p, s), sign in sorted(
+                doc["clefs"].items(), key=lambda kv: (kv[0][0], _natural_key(kv[0][1]))
+            )
+        },
         "pitched_notes": pitched_total,
         "measures": len({m for (_k, m) in per_measure}),
         "streams": len(streams),
